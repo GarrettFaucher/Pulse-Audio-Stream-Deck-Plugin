@@ -783,16 +783,37 @@ let monitor = null;
 let debounceTimer = null;
 let pendingStructural = false;
 
+// pactl emits one line per event, e.g. "Event 'change' on sink #43" or
+// "Event 'new' on client #88". We only react to objects we actually display.
+// Crucially, our own getVolume/inspect/pw-dump calls each register a short-lived
+// PipeWire client, which pactl reports as new/change/remove 'on client'. Reacting
+// to those would create a feedback loop: every refresh spawns wpctl/pw-dump ->
+// client events -> another refresh -> more subprocesses, spinning forever. So we
+// ignore client/module/sample-cache noise and only act on real audio changes.
+const EVENT_RE = /Event '(new|remove|change)' on ([\w-]+)/g;
+const RELEVANT = new Set(["sink", "source", "sink-input", "source-output", "card", "server"]);
+
 function startMonitor() {
   monitor = spawn("pactl", ["subscribe"], { stdio: ["ignore", "pipe", "ignore"] });
 
   monitor.stdout.on("data", (chunk) => {
-    // Distinguish structural changes (device added/removed) from state-only changes
-    // (volume/mute updates). Only structural changes need full re-resolution with name
-    // lookups and pw-dump; state-only changes just need a getVolume call per context.
-    if (/Event '(new|remove)'/.test(chunk.toString())) {
-      pendingStructural = true;
+    const text = chunk.toString();
+    let m, relevant = false;
+    EVENT_RE.lastIndex = 0;
+    while ((m = EVENT_RE.exec(text)) !== null) {
+      const verb = m[1], obj = m[2];
+      if (!RELEVANT.has(obj)) continue; // drop client/module noise -> breaks the feedback loop
+      relevant = true;
+      // Distinguish structural changes (device added/removed, default-device switch) from
+      // state-only changes (volume/mute updates). Only structural changes need full
+      // re-resolution with name lookups and pw-dump; state-only changes just need a
+      // getVolume call per context. A plain 'change' on sink/source/sink-input/card is a
+      // volume/mute update -> light path.
+      if (verb === "new" || verb === "remove" || obj === "server") {
+        pendingStructural = true;
+      }
     }
+    if (!relevant) return; // nothing we display changed; do NOT arm the debounce timer
     // Debounce: coalesce rapid events into a single refresh
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
